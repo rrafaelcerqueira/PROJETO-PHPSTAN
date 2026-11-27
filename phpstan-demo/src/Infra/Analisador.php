@@ -7,9 +7,6 @@ namespace App\Infra;
 use PDO;
 use RuntimeException;
 
-/**
- * Roda o PHPStan pela linha de comando e le o resultado em JSON.
- */
 final class Analisador
 {
     public const PASTAS = [
@@ -21,9 +18,6 @@ final class Analisador
     {
     }
 
-    /**
-     * @return array{total: int, erros: list<array{arquivo: string, linha: int, mensagem: string, identificador: string}>, comando: string}
-     */
     public function rodar(string $pasta, int $nivel): array
     {
         if (!isset(self::PASTAS[$pasta])) {
@@ -57,14 +51,15 @@ final class Analisador
         fclose($pipes[2]);
         proc_close($processo);
 
-        /** @var mixed $json */
         $json = json_decode($saida, true);
+
         if (!is_array($json)) {
             throw new RuntimeException('Resposta inesperada do PHPStan: ' . substr($saida, 0, 300));
         }
 
         $erros = [];
         $arquivos = is_array($json['files'] ?? null) ? $json['files'] : [];
+
         foreach ($arquivos as $caminho => $dados) {
             foreach ($dados['messages'] ?? [] as $msg) {
                 $erros[] = [
@@ -83,37 +78,74 @@ final class Analisador
         ];
     }
 
-    /**
-     * Guarda o resultado no MySQL (aparece no HeidiSQL).
-     *
-     * @param list<array{arquivo: string, linha: int, mensagem: string, identificador: string}> $erros
-     */
     public function salvar(PDO $pdo, string $pasta, int $nivel, array $erros): void
     {
         $pdo->beginTransaction();
 
-        $stmt = $pdo->prepare('INSERT INTO analises (nivel, pasta, total_erros) VALUES (?, ?, ?)');
-        $stmt->execute([$nivel, $pasta, count($erros)]);
-        $analiseId = (int) $pdo->lastInsertId();
+        try {
+            $stmt = $pdo->prepare(
+                'INSERT INTO analises (nivel, pasta, total_erros) VALUES (?, ?, ?)'
+            );
 
-        $stmtErro = $pdo->prepare('INSERT INTO erros (analise_id, arquivo, linha, mensagem) VALUES (?, ?, ?, ?)');
-        foreach ($erros as $erro) {
-            $stmtErro->execute([$analiseId, $erro['arquivo'], $erro['linha'], $erro['mensagem']]);
+            $stmt->execute([$nivel, $pasta, count($erros)]);
+            $analiseId = (int) $pdo->lastInsertId();
+
+            $stmtErro = $pdo->prepare(
+                'INSERT INTO erros (analise_id, arquivo, linha, mensagem) VALUES (?, ?, ?, ?)'
+            );
+
+            foreach ($erros as $erro) {
+                $stmtErro->execute([
+                    $analiseId,
+                    $erro['arquivo'],
+                    $erro['linha'],
+                    $erro['mensagem'],
+                ]);
+            }
+
+            $pdo->commit();
+        } catch (\Throwable $e) {
+            $pdo->rollBack();
+            throw $e;
         }
-
-        $pdo->commit();
     }
 
-    /**
-     * @return list<array<string, mixed>>
-     */
+    public function atualizar(PDO $pdo, int $id, string $pasta, int $nivel): bool
+    {
+        if (!isset(self::PASTAS[$pasta]) || $nivel < 0 || $nivel > 9) {
+            throw new RuntimeException('Dados invalidos para atualizacao.');
+        }
+
+        $stmt = $pdo->prepare(
+            'UPDATE analises SET pasta = ?, nivel = ? WHERE id = ?'
+        );
+
+        $stmt->execute([$pasta, $nivel, $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    public function excluir(PDO $pdo, int $id): bool
+    {
+        $stmt = $pdo->prepare('DELETE FROM analises WHERE id = ?');
+        $stmt->execute([$id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
     public function historico(PDO $pdo): array
     {
-        $stmt = $pdo->query('SELECT id, pasta, nivel, total_erros, criada_em FROM analises ORDER BY id DESC LIMIT 10');
+        $stmt = $pdo->query(
+            'SELECT id, pasta, nivel, total_erros, criada_em
+             FROM analises
+             ORDER BY id DESC
+             LIMIT 10'
+        );
+
         if ($stmt === false) {
             return [];
         }
 
-        return array_values($stmt->fetchAll());
+        return array_values($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 }
